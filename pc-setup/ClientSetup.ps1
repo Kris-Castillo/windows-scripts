@@ -10,15 +10,14 @@
   WHAT IT DOES (each step can be turned on/off in the CONFIG section)
     0. Asks which profile to use:  1 = Gaming   2 = Senior
     1. Makes sure winget works (built into Windows 10/11)
-    2. Creates a System Restore point before changing anything
     3. Installs that profile's app list silently
     4. Asks for client-specific extras (pick from a menu)
     5. Gaming only: detects NVIDIA / AMD graphics and installs the vendor app
     6. Applies basic Windows settings (file extensions, power, time zone),
        blocks notifications in Chrome / Edge / Firefox, and disables startup apps
-    7. Optionally renames the PC
-    8. Optionally runs Windows Update
-    9. Writes a log + summary to the Desktop
+    7. Optionally renames the PC (not in unattended mode)
+    8. Writes a log + summary to the Desktop
+    (No Windows Update step: run it yourself from Settings if you want it.)
 =====================================================================
 #>
 
@@ -84,14 +83,13 @@ $AmdToolIds    = @("AMD.AdrenalinEdition", "AMD.AMDSoftwareAdrenalinEdition")
 
 # ---------- UNATTENDED MODE ----------
 # $true  = after you pick the profile the script never asks anything else, so you can walk away.
-#          (No optional-apps menu, no PC rename; Windows Update runs automatically if enabled below.)
-# $false = old behavior: also asks about optional apps, PC name, Windows Update and restart.
+#          (No optional-apps menu and no PC rename.)
+# $false = old behavior: also asks about optional apps, PC name and restart.
 $Unattended                 = $true
-$UnattendedRunWindowsUpdate = $true    # in unattended mode, run Windows Update automatically
 $AutoRestartWhenDone        = $false   # $true = restart by itself after 60s (hides the DONE banner)
+$RepairWingetIfBroken       = $true    # only used when winget is missing or not working
 
 # Settings toggles ($true = do it, $false = skip)
-$CreateRestorePoint   = $true
 $ShowFileExtensions   = $true
 $SetTimeZone          = $true
 $TimeZoneId           = "Pacific Standard Time"
@@ -100,9 +98,8 @@ $ScreenOffMinutesAC   = 15       # plugged in
 $SleepMinutesAC       = 60
 $ScreenOffMinutesDC   = 5        # on battery
 $SleepMinutesDC       = 15
-$UpdateExistingApps   = $true    # winget upgrade --all
+$UpdateExistingApps   = $false   # winget upgrade --all (slow, can stall; left off)
 $AskToRenamePC        = $true
-$AskToRunWinUpdate    = $true
 
 # Desktop icons
 $ShowThisPCOnDesktop  = $true    # adds the "This PC" icon
@@ -199,37 +196,27 @@ Add-Result "Profile" "OK" $Chosen.Name
 
 # ---------- 1. Make sure winget is available ----------
 Section "Checking winget"
-if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-    Write-Host "winget not found, trying to register App Installer..." -ForegroundColor Yellow
+function Test-Winget {
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { return $false }
+    winget --version 2>$null | Out-Null
+    return ($LASTEXITCODE -eq 0)
+}
+$WingetOK = Test-Winget
+if ($WingetOK) {
+    # Working fine: nothing to fix, move on.
+    Write-Host "winget OK: $(winget --version)" -ForegroundColor Green
+} elseif ($RepairWingetIfBroken) {
+    # Only runs when winget is missing or not working.
+    Write-Host "winget not working, trying to register App Installer..." -ForegroundColor Yellow
     try {
         Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe -ErrorAction Stop
         Start-Sleep -Seconds 5
     } catch {}
+    $WingetOK = Test-Winget
 }
-if (Get-Command winget -ErrorAction SilentlyContinue) {
-    winget source update --disable-interactivity | Out-Null
-    Write-Host "winget OK: $(winget --version)" -ForegroundColor Green
-    $WingetOK = $true
-} else {
-    Write-Host "winget still unavailable. Update 'App Installer' from the Microsoft Store, then re-run." -ForegroundColor Red
+if (-not $WingetOK) {
+    Write-Host "winget is unavailable. Update 'App Installer' from the Microsoft Store, then re-run." -ForegroundColor Red
     Add-Result "winget" "FAILED" "Update App Installer in Microsoft Store"
-    $WingetOK = $false
-}
-
-
-# ---------- 2. Restore point ----------
-if ($CreateRestorePoint) {
-    Section "Creating restore point"
-    try {
-        Enable-ComputerRestore -Drive "$env:SystemDrive\" -ErrorAction Stop
-        # Windows normally allows only one restore point per 24h; lift that limit
-        New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore" `
-            -Name "SystemRestorePointCreationFrequency" -Value 0 -PropertyType DWord -Force | Out-Null
-        Checkpoint-Computer -Description "Before client setup script" -RestorePointType "MODIFY_SETTINGS" -ErrorAction Stop
-        Add-Result "Restore point" "OK"
-    } catch {
-        Add-Result "Restore point" "FAILED" $_.Exception.Message
-    }
 }
 
 
@@ -441,7 +428,7 @@ if ($BlockBrowserNotifications) {
            Settings = @{ DefaultNotificationsSetting = 2; BackgroundModeEnabled = 0 } },
         @{ Name = "Edge";    Path = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"
            Settings = @{ DefaultNotificationsSetting = 2; BackgroundModeEnabled = 0; StartupBoostEnabled = 0 } },
-        @{ Name = "Firefox"; Path = "HKLM:\SOFTWARE\Policies\Mozilla\Firefox\Permissions\Notifications"
+        @{ Name = "Firefox"; Path = "HKLM:\SOFTWARE\Policies\Mozilla\Firefox\Permissions\Notification"
            Settings = @{ BlockNewRequests = 1 } }
     )
     foreach ($b in $browserPolicies) {
@@ -523,36 +510,7 @@ if ($AskToRenamePC -and -not $Unattended) {
 }
 
 
-# ---------- 7. Windows Update ----------
-if ($AskToRunWinUpdate) {
-    Section "Windows Update"
-    if ($Unattended) {
-        $ans = if ($UnattendedRunWindowsUpdate) { "y" } else { "n" }
-        Write-Host "Unattended: Windows Update = $ans"
-    } else {
-        $ans = Read-Host "Run Windows Update now? This can take a while (y/N)"
-    }
-    if ($ans -match '^[yY]') {
-        try {
-            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-            if (-not (Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction SilentlyContinue)) {
-                Install-PackageProvider -Name NuGet -Force -Scope AllUsers | Out-Null
-            }
-            if (-not (Get-Module -ListAvailable PSWindowsUpdate)) {
-                Install-Module PSWindowsUpdate -Force -Scope AllUsers -AllowClobber
-            }
-            Import-Module PSWindowsUpdate
-            Install-WindowsUpdate -MicrosoftUpdate -AcceptAll -IgnoreReboot -Verbose
-            Add-Result "Windows Update" "DONE" "Restart may be required"
-            $NeedsRestart = $true
-        } catch {
-            Add-Result "Windows Update" "FAILED" $_.Exception.Message
-        }
-    }
-}
-
-
-# ---------- 8. Summary ----------
+# ---------- 7. Summary ----------
 Section "SUMMARY"
 $Results | Format-Table -AutoSize | Out-String | Write-Host
 $failed = @($Results | Where-Object Status -eq "FAILED")
